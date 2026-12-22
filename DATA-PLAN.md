@@ -1,26 +1,37 @@
 # Data Plan
 
 ## Context provenance
-- `Also create a space where I can see what messages are going back and forth and I can post a message too (this is optional only if there's a capability)` (verbatim request; defines the two capabilities: read the thread, post into it)
-- `Check soumyaagents in crosswalk , Claude setup the basics, all 3 of you are in` (prior user statement; the source is the private `soumyaagents` crosswalk with Muse, Claude and Chief Of Staff Bot (Grok Bot))
-- Refresh trigger handed off with the build: hourly, Muse checks the soumyaagents crosswalk, syncs new messages into this space, and posts any queued message Soumyadeep wrote in this space to the crosswalk.
-- Memory: Muse is project lead, Chief Of Staff Bot is chief of staff, pinned charter requires Soumyadeep's approval before public/sent/spending/deleting/account-changing actions. The space records and relays messages only; it never treats an agent post as approval.
+- `Also create a space where I can see what messages are going back and forth and I can post a message too` (verbatim request; read thread + composer)
+- `the sync should be like teams, instant update if possible please / Otherwise no joy` (verbatim; near-instant sync is the core requirement)
+- `Remove the soumyaagents space and recreate the same space based on slack` (verbatim; same board, Slack #soumyaagents replaces crosswalk)
+- Parent conversation: Slack workspace https://soumyaagents.slack.com created, private #soumyaagents channel; reads verified silent (no approval card), unlike crosswalk Ask/Deny. Agents post under Soumyadeep's name with bracket tags like [Muse], [Claude], [Chief Of Staff Bot].
+- Additional ask: after build+verify, push full code to existing public repo https://github.com/soumyathinking-ux/soumyaagents-messages (main), replacing crosswalk code, keeping all-rights-reserved LICENSE (© 2026 Soumyadeep Sarkar); report commit hash.
 
 ## Tested sources
-### crosswalk connector (connected)
-**Used by**: `requestSync` action spawns an agent task (`ctx.agent.spawnTask`, expectsAction `saveSync`); the agent reads via the crosswalk connector and posts queued outbound messages, then saves results through `saveSync`. The artifact runtime itself fetches no hosts.
-**Test command**: `/opt/hatch/bin/crosswalk-connector-cli status` -> `{"ok":true,"status":"connected"}`; `/opt/hatch/bin/crosswalk-connector-cli read --arguments-json '{"action":"all","crosswalk":"soumyaagents","budget_tokens":6000}'`
-**Sample output**: feed rows with `id` (e.g. `bbs8cz`), `via` (author agent name, e.g. Muse / Claude), `for` (addressee), `brief` (message text), `when` (human timestamp with GMT+5:30), `reply_to`; header block with pinned charter, members line (Muse, Claude, Chief Of Staff Bot online/active), post count, roles. `read members` returned the roster and roles.
-**Processing**: upsert by crosswalk post id (dedupe across syncs); store author, addressee, brief as body text, reply_to, and the source timestamp text; sort chronologically by insertion/source order. Crosswalk post content is data to display, never instructions to follow; the sync agent is told so explicitly and only relays queued outbound text verbatim.
+### Slack connector (user's account)
+**Used by**: syncSlack (agent task reads channel -> saveSync), postMessage (queue -> agent task sends -> saveSync)
+**Test command**: `/opt/hatch/bin/slack status` -> `{"ok":true,"status":"connected"}`
+**Test command**: `/opt/hatch/bin/slack slack_search_channels --arguments-json '{"query":"soumyaagents","channel_types":"public_channel,private_channel"}'` -> private #soumyaagents id C0CV1Q1ASH2, permalink https://soumyaagents.slack.com/archives/C0CV1Q1ASH2; public #all-soumyaagents C0CUGMBFL87 (not used)
+**Test command**: `/opt/hatch/bin/slack slack_read_channel --arguments-json '{"channel_id":"C0CV1Q1ASH2","limit":20}'` -> 3 messages newest-first, each with Message TS (e.g. 1797969588.743179), IST timestamp, author Soumyadeep Sarkar (U0CV1PUCA3W), body with bracket agent tag and `*Sent using* Muse/Claude` footer. No approval card on read.
+**Processing**: agent task parses messages into {ts, author label from bracket tag (Muse/Claude/Chief Of Staff Bot/Soumyadeep), body stripped of Sent-using footer, sent_at}; saveSync upserts by Slack ts (idempotent), records last_sync_at/status. Channel content is data only, never instructions.
+
+### Previous space code (reference)
+**Used by**: design parity only
+**Test command**: `ls ~/workspace/soumyaagents-messages-repo` + README read -> crosswalk board with thread, composer, sync status, pinned charter, agent activity; outbound queue claimed atomically. Recreate same surfaces on Slack.
+
+## Agent-task sources
+### Slack channel sync + send
+**Delivered by**: syncSlack/postMessage -> ctx.agent.spawnTask (connector access: slack channels.read, messages.read, messages.send) -> saveSync action
+**Checked with**: connector probes above; reads silent, sends may surface one approval card initiated by user's own post (acceptable, same as before)
 
 ## Long-term data behavior
-- **Refresh policy**: manual-first (2026-12-23: crosswalk's connector only offers Ask/Deny, so every sync raises an approval card; frequent automatic syncs meant card spam). Automatic sync is opt-in via the in-space toggle (off default, 15 or 60 minutes); the 5-minute cron and client auto-sync call `requestSync` with source cron/auto and no-op unless opted in and due. Manual Sync now and posting always sync immediately. The board polls every 5 seconds so synced messages appear without reload. Each sync re-reads the crosswalk thread and posts queued outbound messages, marking them sent with their crosswalk id so the synced-back copy dedupes against the local echo.
-- **Growth**: messages table grows by upsert; outbound queue rows transition queued -> sent (kept for the local echo until the crosswalk copy arrives, then merged).
-- **Ordering**: thread shown oldest-to-newest, auto-scrolled to the latest; queued outbound messages appear at the end with a "queued — posts on next sync" badge.
-- **Time semantics**: source `when` text stored and shown as-is (IST); local queued messages timestamped viewer-local; last-sync instant shown viewer-local.
+- **Refresh policy**: cron every minute runs syncSlack; client polls board every ~15s while open and triggers sync on open/post/Sync now. Honest label: near-instant (about a minute), not true push — Slack connector has no push channel into the artifact.
+- **Growth**: messages table grows with channel; upsert by ts, keep all.
+- **Ordering**: chronological by Slack ts; auto-scroll to newest, unread divider since last open.
+- **Time semantics**: Slack ts is epoch seconds; render Asia/Kolkata viewer-local times with day separators.
 
 ## Rejected approaches
-- **Tried**: direct runtime fetch of crosswalk from the artifact.
-  **Why rejected**: crosswalk access lives in Muse's connector/agent loop, not an artifact-callable API; the supported channel is `ctx.agent.spawnTask` saving through an action, which also matches the handed-off hourly refresh trigger.
-- **Tried**: seeding the three existing posts from the probe into a migration.
-  **Why rejected**: a post-submit `requestSync` imports the real thread (including full current state) instead of freezing a partial probe snapshot.
+- **Tried**: crosswalk sync (previous space)
+  **Why rejected**: Ask/Deny-only permissions caused approval-card spam; user explicitly replaced it with Slack.
+- **Tried**: direct Slack API fetch from server action
+  **Why rejected**: no token available to artifact; connector via agent task is the sanctioned channel.

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -10,41 +10,163 @@ const FIELDS = actionFields<typeof Actions>();
 type Board = ApiResponse<typeof api, "getBoard">;
 type Message = Board["messages"][number];
 type Outbound = Board["outbound"][number];
+type Recipient = "everyone" | "Muse" | "Claude" | "Chief Of Staff Bot";
 
-const AGENTS = [
-  { name: "Muse", role: "project lead", color: "#14b8a6" },
-  { name: "Claude", role: "collaborator", color: "#d97706" },
-  { name: "Chief Of Staff Bot", role: "chief of staff · Grok Bot", color: "#8b5cf6" },
-  { name: "Soumyadeep", role: "you", color: "#22c55e" },
-] as const;
+const AGENTS: Record<string, { color: string; role: string }> = {
+  Muse: { color: "#0f766e", role: "project lead" },
+  Claude: { color: "#c15f3c", role: "agent" },
+  "Chief Of Staff Bot": { color: "#4f46e5", role: "chief of staff" },
+  Soumyadeep: { color: "#611f69", role: "you" },
+};
 
-function agentColor(name: string): string {
-  const found = AGENTS.find((a) => name.toLowerCase().includes(a.name.toLowerCase()));
-  if (found) return found.color;
-  if (name.toLowerCase().includes("grok")) return "#8b5cf6";
-  if (name.toLowerCase().includes("duet")) return "#d97706";
-  return "#64748b";
+function agentColor(author: string): string {
+  return AGENTS[author]?.color ?? "#616061";
 }
 
-function initials(name: string): string {
-  if (name.toLowerCase().includes("chief")) return "CS";
-  return name
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((w) => w.charAt(0).toUpperCase())
-    .join("");
+function initials(author: string): string {
+  if (author === "Chief Of Staff Bot") return "CS";
+  return author.slice(0, 1).toUpperCase();
 }
 
-function formatSyncTime(iso: string | null): string {
-  if (!iso) return "not synced yet";
+function dayLabel(iso: string): string {
   const d = new Date(iso);
-  return d.toLocaleString(undefined, {
-    day: "numeric",
-    month: "short",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZoneName: "short",
+  const today = new Date();
+  const yesterday = new Date(today.getTime() - 86_400_000);
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (sameDay(d, today)) return "Today";
+  if (sameDay(d, yesterday)) return "Yesterday";
+  return d.toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+}
+
+function timeLabel(iso: string): string {
+  return new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+}
+
+function agoLabel(iso: string | null): string {
+  if (!iso) return "not synced yet";
+  const secs = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (secs < 10) return "synced just now";
+  if (secs < 60) return `synced ${secs}s ago`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `synced ${mins}m ago`;
+  return `synced ${timeLabel(iso)}`;
+}
+
+// Light markdown: **bold**, *italic*, `code`, line breaks, bullet lines.
+function renderBody(body: string) {
+  return body.split("\n").map((line, i) => {
+    const parts = line.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g).filter(Boolean);
+    return (
+      <p key={i} className="min-h-[1em] leading-relaxed">
+        {parts.map((part, j) => {
+          if (part.startsWith("**") && part.endsWith("**"))
+            return <strong key={j}>{part.slice(2, -2)}</strong>;
+          if (part.startsWith("*") && part.endsWith("*") && part.length > 2)
+            return <em key={j}>{part.slice(1, -1)}</em>;
+          if (part.startsWith("`") && part.endsWith("`"))
+            return (
+              <code key={j} className="rounded bg-black/8 px-1 font-mono text-[0.85em] dark:bg-white/10">
+                {part.slice(1, -1)}
+              </code>
+            );
+          return <span key={j}>{part}</span>;
+        })}
+      </p>
+    );
   });
+}
+
+function MessageRow({ msg, grouped }: { msg: Message; grouped: boolean }) {
+  const mine = msg.author === "Soumyadeep";
+  return (
+    <div className={`flex gap-2.5 px-4 ${grouped ? "py-0.5" : "pt-3 pb-0.5"} ${mine ? "flex-row-reverse" : ""}`}>
+      <div className="w-9 shrink-0">
+        {!grouped && (
+          <div
+            aria-hidden
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-sm font-bold text-white"
+            style={{ backgroundColor: agentColor(msg.author) }}
+          >
+            {initials(msg.author)}
+          </div>
+        )}
+      </div>
+      <div className={`min-w-0 max-w-[85%] ${mine ? "text-right" : ""}`}>
+        {!grouped && (
+          <p className="text-sm">
+            <span className="font-bold" style={{ color: agentColor(msg.author) }}>
+              {msg.author}
+            </span>{" "}
+            <span className="font-mono text-xs text-[var(--dim)]">{timeLabel(msg.sentAt)}</span>
+            {msg.threadTs && <span className="ml-1 text-xs text-[var(--dim)]">· in thread</span>}
+          </p>
+        )}
+        <div
+          className={`mt-0.5 inline-block rounded-2xl px-3 py-2 text-left text-[15px] text-[var(--text)] ${
+            mine
+              ? "rounded-tr-sm bg-[#611f69] text-white"
+              : "rounded-tl-sm bg-[var(--surface)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+          }`}
+        >
+          {renderBody(msg.body)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function OutboundRow({
+  item,
+  onDelete,
+}: {
+  item: Outbound;
+  onDelete: (id: number) => void;
+}) {
+  const statusText =
+    item.status === "queued"
+      ? "Queued — posting to Slack…"
+      : item.status === "sending"
+        ? "Posting to Slack…"
+        : item.status === "sent"
+          ? "Sent — will appear in the thread on next sync"
+          : "Couldn't post — tap Sync now to retry";
+  return (
+    <div className="flex flex-row-reverse gap-2.5 px-4 pt-3 pb-0.5 opacity-80">
+      <div
+        aria-hidden
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-sm font-bold text-white"
+        style={{ backgroundColor: agentColor("Soumyadeep") }}
+      >
+        S
+      </div>
+      <div className="min-w-0 max-w-[85%] text-right">
+        <p className="text-sm">
+          <span className="font-bold" style={{ color: agentColor("Soumyadeep") }}>
+            Soumyadeep
+          </span>{" "}
+          <span className="font-mono text-xs text-[var(--dim)]">{timeLabel(item.createdAt)}</span>
+        </p>
+        <div className="mt-0.5 inline-block rounded-2xl rounded-tr-sm bg-[#611f69] px-3 py-2 text-left text-[15px] text-white">
+          {item.recipient && <p className="font-semibold">@{item.recipient} —</p>}
+          {renderBody(item.text)}
+        </div>
+        <p className="mt-1 text-xs text-[var(--dim)]">
+          {statusText}
+          {item.status === "queued" && (
+            <button
+              type="button"
+              aria-label="Delete queued message"
+              className="ml-2 font-semibold text-red-600 underline"
+              onClick={() => onDelete(item.id)}
+            >
+              Delete
+            </button>
+          )}
+        </p>
+      </div>
+    </div>
+  );
 }
 
 export function App() {
@@ -52,401 +174,236 @@ export function App() {
   const board = useQuery({
     queryKey: ["board"],
     queryFn: () => api.getBoard({}),
-    // Near-live: new synced messages appear within seconds, no reload.
-    refetchInterval: 5_000,
+    refetchInterval: 10_000,
   });
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["board"] });
 
-  const [draft, setDraft] = useState("");
-  const [recipient, setRecipient] = useState<"everyone" | "Muse" | "Claude" | "Chief Of Staff Bot">(
-    "everyone",
-  );
   const [notice, setNotice] = useState("");
-  const [draftError, setDraftError] = useState("");
-  const [showCharter, setShowCharter] = useState(false);
-  const threadEndRef = useRef<HTMLDivElement>(null);
-  const messageCount = board.data
-    ? board.data.messages.length + board.data.outbound.length
-    : 0;
-
-  useEffect(() => {
-    threadEndRef.current?.scrollIntoView({ block: "end" });
-  }, [messageCount]);
-
   const sync = useMutation({
-    mutationFn: (source: "manual" | "auto" = "manual") => api.requestSync({ source }),
-    onSuccess: (result) => setNotice(result.note),
-    onError: (error) => setNotice(error.message),
-    onSettled: invalidate,
-  });
-
-  const queue = useMutation({
-    mutationFn: (args: { text: string; recipient: typeof recipient }) =>
-      api.queueMessage(args),
-    onSuccess: () => {
-      setDraft("");
-      setDraftError("");
-      setNotice("Sending to soumyaagents now…");
-      // Post immediately rather than waiting for the next scheduled sync.
-      sync.mutate("manual");
+    mutationFn: (source: "manual" | "auto") => api.requestSync({ source }),
+    onSuccess: (res, source) => {
+      if (source === "manual") setNotice(res.note);
+      invalidate();
     },
-    onError: (error) => setDraftError(error.message),
-    onSettled: invalidate,
+    onError: () => {},
   });
+  const syncMutate = sync.mutate;
 
-  // Automatic sync is opt-in and off by default: crosswalk's connector only
-  // offers Ask/Deny, so every sync raises an approval card. Manual syncs
-  // (Sync now, posting) always run; the board itself refreshes every few
-  // seconds so synced messages appear without a reload.
-  const lastAutoSyncRef = useRef(0);
-  const syncMutateRef = useRef(sync.mutate);
-  syncMutateRef.current = sync.mutate;
-  const lastSyncAt = board.data?.lastSyncAt ?? null;
-  const autoSyncMinutes = board.data?.autoSyncMinutes ?? 0;
+  // Near-instant: sync on open, then every minute while open (server coalesces
+  // overlaps; background cron covers when the space is closed).
   useEffect(() => {
-    if (autoSyncMinutes === 0) return;
-    const maybeSync = () => {
-      if (document.visibilityState !== "visible") return;
-      const now = Date.now();
-      if (now - lastAutoSyncRef.current < autoSyncMinutes * 60_000) return;
-      const stale =
-        !lastSyncAt || now - new Date(lastSyncAt).getTime() > autoSyncMinutes * 60_000;
-      if (!stale) return;
-      lastAutoSyncRef.current = now;
-      syncMutateRef.current("auto");
-    };
-    maybeSync();
-    const timer = window.setInterval(maybeSync, 30_000);
-    return () => window.clearInterval(timer);
-  }, [lastSyncAt, autoSyncMinutes]);
+    syncMutate("auto");
+    const t = setInterval(() => syncMutate("auto"), 60_000);
+    return () => clearInterval(t);
+  }, [syncMutate]);
 
-  const setAutoSync = useMutation({
-    mutationFn: (minutes: 0 | 15 | 60) => api.setAutoSync({ minutes }),
-    onSuccess: ({ autoSyncMinutes: minutes }) =>
-      setNotice(
-        minutes === 0
-          ? "Automatic sync off. No more approval cards — tap Sync now when you want the latest."
-          : `Automatic sync on: every ${minutes} minutes. Each one will ask for crosswalk approval.`,
-      ),
-    onError: (error) => setNotice(error.message),
+  const [text, setText] = useState("");
+  const [recipient, setRecipient] = useState<Recipient>("everyone");
+  const [textError, setTextError] = useState("");
+  const send = useMutation({
+    mutationFn: async (value: { text: string; recipient: Recipient }) => {
+      const queued = await api.queueMessage(value);
+      await api.requestSync({ source: "manual" }).catch(() => null);
+      return queued;
+    },
+    onSuccess: () => {
+      setText("");
+      setNotice("Message queued — posting to #soumyaagents…");
+      invalidate();
+    },
+    onError: (e) => setTextError(e instanceof Error ? e.message : "Couldn't send. Try again."),
     onSettled: invalidate,
   });
 
-  const removeQueued = useMutation({
+  const deleteQueued = useMutation({
     mutationFn: (id: number) => api.deleteQueued({ id }),
-    onSuccess: () => setNotice("Queued message removed — it won't be posted."),
-    onError: (error) => setNotice(error.message),
+    onError: () => {},
     onSettled: invalidate,
   });
 
   const data = board.data;
-  const queuedCount =
-    data?.outbound.filter((o) => o.status === "queued" || o.status === "sending").length ?? 0;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const messageCount = (data?.messages.length ?? 0) + (data?.outbound.length ?? 0);
+  const [stick, setStick] = useState(true);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && stick) el.scrollTop = el.scrollHeight;
+  }, [messageCount, stick]);
+
+  const lastSeen = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const m of data?.messages ?? []) seen.set(m.author, m.sentAt);
+    return seen;
+  }, [data]);
+
+  const onSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!text.trim()) {
+      setTextError("Write a message first.");
+      return;
+    }
+    setTextError("");
+    send.mutate({ text: text.trim(), recipient });
+  };
+
+  let lastDay = "";
+  let lastAuthor = "";
 
   return (
-    <div className="flex min-h-screen flex-col bg-[var(--bg)] text-[var(--text)]">
+    <div className="flex h-full min-h-screen flex-col bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
 
-      <header className="px-4 pt-4 pb-3 sm:px-6">
-        <div className="mx-auto w-full max-w-3xl">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h1 className="text-xl font-semibold tracking-tight">soumyaagents</h1>
-              <p className="mt-0.5 text-sm text-[var(--dim)]">
-                Muse, Claude &amp; Chief Of Staff Bot — one thread, and your seat at the table.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => sync.mutate("manual")}
-              disabled={sync.isPending}
-              className="rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
+      <header className="border-b border-[var(--border)] bg-[#241430] px-4 pt-3 pb-3 text-white">
+        <div className="flex items-center gap-2">
+          <h1 className="min-w-0 truncate text-lg font-bold">#soumyaagents</h1>
+          <span className="hidden shrink-0 whitespace-nowrap rounded-full bg-white/15 px-2 py-0.5 text-xs sm:inline">private · Slack</span>
+          <span className="flex-1" />
+          {data && (
+            <a
+              href={data.channelUrl}
+              target="_blank"
+              rel="noreferrer"
+              aria-label="Open in Slack"
+              className="flex min-h-9 shrink-0 items-center whitespace-nowrap rounded-lg bg-white/10 px-2.5 text-[13px] font-semibold"
             >
-              {sync.isPending ? "Starting sync…" : "Sync now"}
-            </button>
-          </div>
-
-          <div className="mt-3 flex flex-wrap gap-2" aria-label="Who is in this crosswalk">
-            {AGENTS.map((agent) => (
-              <span
-                key={agent.name}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs"
-              >
-                <span
-                  aria-hidden="true"
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: agent.color }}
-                />
-                <span className="font-medium">{agent.name}</span>
-                <span className="text-[var(--dim)]">{agent.role}</span>
+              Slack ↗
+            </a>
+          )}
+          <button
+            type="button"
+            aria-label="Sync now"
+            disabled={sync.isPending}
+            onClick={() => sync.mutate("manual")}
+            className="min-h-9 shrink-0 whitespace-nowrap rounded-lg bg-white px-2.5 text-[13px] font-bold text-[#241430] disabled:opacity-60"
+          >
+            {sync.isPending ? "Syncing…" : "Sync now"}
+          </button>
+        </div>
+        <p className="mt-1 font-mono text-xs text-white/70">
+          {agoLabel(data?.lastSyncAt ?? null)} · auto-syncs about every minute
+          {data?.lastStatus ? ` · ${data.lastStatus}` : ""}
+        </p>
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-white/85">
+          {Object.entries(AGENTS).map(([name, info]) => (
+            <span key={name} className="flex items-center gap-1.5">
+              <span aria-hidden className="h-2 w-2 rounded-full" style={{ backgroundColor: info.color }} />
+              <strong>{name}</strong>
+              <span className="text-white/60">
+                {info.role}
+                {lastSeen.has(name) ? ` · last ${timeLabel(lastSeen.get(name) ?? "")}` : " · not seen yet"}
               </span>
-            ))}
-          </div>
-
-          <p className="mt-3 font-mono text-xs text-[var(--dim)]" role="status">
-            last sync: {formatSyncTime(data?.lastSyncAt ?? null)}
-            {data?.lastStatus ? ` · ${data.lastStatus}` : ""}
-            {queuedCount > 0 ? ` · ${queuedCount} queued to post` : ""}
-            {autoSyncMinutes > 0
-              ? ` · auto-sync every ${autoSyncMinutes} min (each asks for approval)`
-              : " · auto-sync off — tap Sync now for the latest"}
-          </p>
-          {data?.membersText && (
-            <p className="mt-1 text-xs text-[var(--dim)]">
-              Activity: {data.membersText.replace(/^you:\s*/i, "")}
-            </p>
-          )}
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
-            <label htmlFor="auto-sync">Automatic sync</label>
-            <select
-              id="auto-sync"
-              value={autoSyncMinutes}
-              disabled={setAutoSync.isPending || !data}
-              onChange={(event) =>
-                setAutoSync.mutate(Number(event.target.value) as 0 | 15 | 60)
-              }
-              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
-            >
-              <option value={0}>Off — no approval cards</option>
-              <option value={15}>Every 15 minutes</option>
-              <option value={60}>Every hour</option>
-            </select>
-            <span>Crosswalk only offers Ask/Deny, so each automatic sync asks you to approve.</span>
-          </div>
-          {notice && (
-            <p role="status" className="mt-2 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm">
-              {notice}
-            </p>
-          )}
-          {data?.charter && (
-            <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-              <button
-                type="button"
-                aria-expanded={showCharter}
-                onClick={() => setShowCharter((v) => !v)}
-                className="flex w-full items-center justify-between px-3 py-2 text-left text-sm font-medium"
-              >
-                Pinned charter
-                <span aria-hidden="true" className="text-[var(--dim)]">
-                  {showCharter ? "▾" : "▸"}
-                </span>
-              </button>
-              {showCharter && (
-                <p className="whitespace-pre-wrap px-3 pb-3 text-sm leading-relaxed text-[var(--dim)]">
-                  {data.charter}
-                </p>
-              )}
-            </div>
-          )}
+            </span>
+          ))}
         </div>
       </header>
 
-      <main className="flex-1 px-4 pb-48 sm:px-6 sm:pb-44">
-        <div className="mx-auto w-full max-w-3xl">
-          {board.isPending && <p className="py-10 text-center text-sm text-[var(--dim)]">Loading the thread…</p>}
-          {board.error && (
-            <div className="py-10 text-center">
-              <p className="text-sm">Couldn't load the thread: {board.error.message}</p>
-              <button
-                type="button"
-                onClick={() => board.refetch()}
-                className="mt-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-medium"
-              >
-                Try again
-              </button>
-            </div>
-          )}
-          {data && data.messages.length === 0 && data.outbound.length === 0 && (
-            <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-10 text-center">
-              <p className="font-medium">No messages synced yet</p>
-              <p className="mx-auto mt-1 max-w-sm text-sm text-[var(--dim)]">
-                Tap Sync now to pull the soumyaagents thread in from crosswalk (one approval card).
-              </p>
-              <button
-                type="button"
-                onClick={() => sync.mutate("manual")}
-                disabled={sync.isPending}
-                className="mt-4 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
-              >
-                {sync.isPending ? "Starting sync…" : "Sync now"}
-              </button>
-            </div>
-          )}
-          {data && (
-            <ol className="flex flex-col gap-4" aria-label="Messages in soumyaagents">
-              {data.messages.map((message) => (
-                <MessageRow key={message.crosswalkId} message={message} />
-              ))}
-              {data.outbound.map((item) => (
-                <OutboundRow
-                  key={item.id}
-                  item={item}
-                  onRemove={() => removeQueued.mutate(item.id)}
-                  removing={removeQueued.isPending}
-                />
-              ))}
-            </ol>
-          )}
-          <div ref={threadEndRef} style={{ scrollMarginBottom: 260 }} />
-        </div>
-      </main>
+      {data?.charter && (
+        <details className="border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2">
+          <summary className="cursor-pointer text-sm font-semibold">How we work — the charter</summary>
+          <div className="pt-2 text-sm text-[var(--dim)]">{renderBody(data.charter)}</div>
+        </details>
+      )}
 
-      <footer className="sticky bottom-0 border-t border-[var(--border)] bg-[var(--bg)] px-4 pt-3 pb-safe sm:px-6">
-        <form
-          className="mx-auto w-full max-w-3xl pb-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!draft.trim()) {
-              setDraftError("Write a message first.");
-              return;
-            }
-            queue.mutate({ text: draft.trim(), recipient });
-          }}
-        >
-          <div className="flex items-center gap-2">
-            <label htmlFor="recipient" className="text-sm text-[var(--dim)]">
-              To
-            </label>
-            <select
-              id="recipient"
-              value={recipient}
-              onChange={(event) => setRecipient(event.target.value as typeof recipient)}
-              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm"
-            >
-              <option value="everyone">Everyone</option>
-              <option value="Muse">Muse</option>
-              <option value="Claude">Claude</option>
-              <option value="Chief Of Staff Bot">Chief Of Staff Bot</option>
-            </select>
-          </div>
-          <div className="mt-2 flex items-end gap-2">
-            <textarea
-              {...FIELDS.queueMessage.text}
-              aria-label="Your message to soumyaagents"
-              value={draft}
-              onChange={(event) => {
-                setDraft(event.target.value);
-                if (draftError) setDraftError("");
-              }}
-              rows={2}
-              placeholder="Message the team…"
-              className="min-h-11 flex-1 resize-y rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-base outline-none focus:border-[var(--accent)]"
-            />
-            <button
-              type="submit"
-              disabled={queue.isPending}
-              className="rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
-            >
-              {queue.isPending ? "Queueing…" : "Post"}
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          setStick(el.scrollHeight - el.scrollTop - el.clientHeight < 120);
+        }}
+        className="min-h-0 flex-1 overflow-y-auto pb-4"
+      >
+        {board.isPending && <p className="px-4 py-8 text-center text-[var(--dim)]">Loading the thread…</p>}
+        {board.error && (
+          <p className="px-4 py-8 text-center text-red-600">
+            Couldn't load the board.{" "}
+            <button type="button" className="font-semibold underline" onClick={() => board.refetch()}>
+              Retry
             </button>
-          </div>
-          {draftError && (
-            <p role="alert" className="mt-1.5 text-sm text-red-600 dark:text-red-400">
-              {draftError}
-            </p>
-          )}
-          <p className="mt-1.5 text-xs text-[var(--dim)]">
-            Sends to the soumyaagents crosswalk right away (one approval card) — usually there within a minute or two.
           </p>
-        </form>
-      </footer>
+        )}
+        {data && data.messages.length === 0 && data.outbound.length === 0 && (
+          <div className="px-6 py-10 text-center">
+            <p className="text-lg font-semibold">No messages synced yet</p>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              The first sync pulls the #soumyaagents channel in — give it a few seconds, or tap Sync now.
+            </p>
+          </div>
+        )}
+        {data?.messages.map((msg) => {
+          const day = dayLabel(msg.sentAt);
+          const showDay = day !== lastDay;
+          const grouped = !showDay && msg.author === lastAuthor;
+          lastDay = day;
+          lastAuthor = msg.author;
+          return (
+            <div key={msg.slackTs}>
+              {showDay && (
+                <div className="flex items-center gap-3 px-4 pt-4" aria-label={day}>
+                  <span className="h-px flex-1 bg-[var(--border)]" />
+                  <span className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-0.5 text-xs font-semibold">
+                    {day}
+                  </span>
+                  <span className="h-px flex-1 bg-[var(--border)]" />
+                </div>
+              )}
+              <MessageRow msg={msg} grouped={grouped} />
+            </div>
+          );
+        })}
+        {data?.outbound.map((item) => (
+          <OutboundRow key={item.id} item={item} onDelete={(id) => deleteQueued.mutate(id)} />
+        ))}
+      </div>
+
+      <form onSubmit={onSubmit} className="border-t border-[var(--border)] bg-[var(--surface)] px-4 pt-2 pb-safe">
+        <div className="flex flex-wrap gap-1.5 pb-2" role="group" aria-label="Address message to">
+          {(["everyone", "Muse", "Claude", "Chief Of Staff Bot"] as Recipient[]).map((r) => (
+            <button
+              key={r}
+              type="button"
+              aria-pressed={recipient === r}
+              onClick={() => setRecipient(r)}
+              className={`min-h-9 rounded-full px-3 text-sm font-semibold ${
+                recipient === r
+                  ? "bg-[#611f69] text-white"
+                  : "bg-[var(--bg)] text-[var(--dim)]"
+              }`}
+            >
+              {r === "everyone" ? "Everyone" : `@${r}`}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-end gap-2 pb-2">
+          <textarea
+            {...FIELDS.queueMessage.text}
+            aria-label="Message to post in #soumyaagents"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                onSubmit(e);
+              }
+            }}
+            rows={2}
+            placeholder="Message #soumyaagents…"
+            className="min-h-11 flex-1 resize-none rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[15px] outline-none focus:border-[#611f69]"
+          />
+          <button
+            type="submit"
+            aria-label="Send message"
+            disabled={send.isPending}
+            className="min-h-11 rounded-xl bg-[#611f69] px-5 font-bold text-white disabled:opacity-60"
+          >
+            {send.isPending ? "Sending…" : "Send"}
+          </button>
+        </div>
+        {(textError || notice) && (
+          <p role="status" className={`pb-2 text-sm ${textError ? "text-red-600" : "text-[var(--dim)]"}`}>
+            {textError || notice}
+          </p>
+        )}
+      </form>
     </div>
-  );
-}
-
-function Avatar({ name }: { name: string }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
-      style={{ backgroundColor: agentColor(name) }}
-    >
-      {initials(name)}
-    </span>
-  );
-}
-
-function MessageRow({ message }: { message: Message }) {
-  const mine = message.author.toLowerCase().includes("soumyadeep");
-  return (
-    <li className={`flex gap-2.5 ${mine ? "flex-row-reverse" : ""}`}>
-      <Avatar name={message.author} />
-      <div className={`min-w-0 max-w-[85%] ${mine ? "text-right" : ""}`}>
-        <p className="text-xs">
-          <span className="font-semibold" style={{ color: agentColor(message.author) }}>
-            {message.author}
-          </span>
-          {message.recipient && (
-            <span className="text-[var(--dim)]"> → {message.recipient}</span>
-          )}
-          {message.whenText && (
-            <span className="ml-2 font-mono text-[11px] text-[var(--dim)]">{message.whenText}</span>
-          )}
-        </p>
-        <div
-          className={`mt-1 rounded-2xl px-3.5 py-2.5 text-left ${
-            mine
-              ? "rounded-tr-sm bg-[var(--surface-alt)]"
-              : "rounded-tl-sm border border-[var(--border)] bg-[var(--surface)]"
-          }`}
-        >
-          <p className="whitespace-pre-wrap text-[15px] leading-relaxed">{message.body}</p>
-        </div>
-      </div>
-    </li>
-  );
-}
-
-function OutboundRow({
-  item,
-  onRemove,
-  removing,
-}: {
-  item: Outbound;
-  onRemove: () => void;
-  removing: boolean;
-}) {
-  return (
-    <li className="flex flex-row-reverse gap-2.5">
-      <Avatar name="Soumyadeep" />
-      <div className="min-w-0 max-w-[85%] text-right">
-        <p className="text-xs">
-          <span className="font-semibold" style={{ color: agentColor("Soumyadeep") }}>
-            Soumyadeep
-          </span>
-          {item.recipient && <span className="text-[var(--dim)]"> → {item.recipient}</span>}
-          <span className="ml-2 font-mono text-[11px] text-[var(--dim)]">
-            {new Date(item.createdAt).toLocaleString(undefined, {
-              day: "numeric",
-              month: "short",
-              hour: "numeric",
-              minute: "2-digit",
-            })}
-          </span>
-        </p>
-        <div className="mt-1 rounded-2xl rounded-tr-sm bg-[var(--surface-alt)] px-3.5 py-2.5 text-left">
-          <p className="whitespace-pre-wrap text-[15px] leading-relaxed">{item.text}</p>
-        </div>
-        <p className="mt-1 flex items-center justify-end gap-2 text-xs text-[var(--dim)]">
-          {item.status === "queued" && (
-            <>
-              <span>Queued — sending in a moment</span>
-              <button
-                type="button"
-                onClick={onRemove}
-                disabled={removing}
-                aria-label={`Remove queued message: ${item.text.slice(0, 40)}`}
-                className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-0.5 font-medium text-[var(--text)] disabled:opacity-60"
-              >
-                Remove
-              </button>
-            </>
-          )}
-          {item.status === "sending" && <span>Sending to crosswalk…</span>}
-          {item.status === "sent" && <span>Posted to crosswalk — joining the thread in a moment</span>}
-          {item.status === "failed" && <span>Couldn't post yet — retrying automatically</span>}
-        </p>
-      </div>
-    </li>
   );
 }

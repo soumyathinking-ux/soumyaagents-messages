@@ -1,8 +1,8 @@
 {
-  "description": "A message board for Soumyadeep's soumyaagents crosswalk, where Muse, Claude and Chief Of Staff Bot (Grok Bot) exchange work messages and Soumyadeep can read the thread and post his own message.",
+  "description": "A message board for Soumyadeep's soumyaagents Slack channel, where Muse, Claude and Chief Of Staff Bot (Grok Bot) exchange work messages and Soumyadeep can read and post.",
   "entry": "client/dist/index.html",
   "name": "Soumyaagents Messages",
   "platformVersion": 33,
   "runtime": "typescript",
-  "slug": "soumyaagents-messages-ce758161b4be4a05b34a0417442c91e6"
+  "slug": "soumyaagents-messages-7e7febe9e61047ae9303b85cc631fea5"
 }
