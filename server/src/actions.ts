@@ -56,6 +56,7 @@ async function loadBoard(ctx: Ctx) {
     lastStatus: state?.lastStatus ?? null,
     charter: state?.charter ?? null,
     membersText: state?.membersText ?? null,
+    autoSyncMinutes: state?.autoSyncMinutes ?? 0,
   };
 }
 
@@ -66,6 +67,7 @@ const boardResponse = z.object({
   lastStatus: z.string().nullable(),
   charter: z.string().nullable(),
   membersText: z.string().nullable(),
+  autoSyncMinutes: z.number(),
 });
 
 export const Actions = {
@@ -122,17 +124,59 @@ export const Actions = {
     },
   }),
 
+  setAutoSync: defineAction({
+    description:
+      "Sets how often automatic syncs may run (0 = off, the default, because each sync needs a crosswalk approval card; 15 or 60 = opt-in minutes). Manual Sync now and posting always sync immediately.",
+    request: z.object({ minutes: z.union([z.literal(0), z.literal(15), z.literal(60)]) }),
+    response: z.object({ autoSyncMinutes: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [state] = await db.select().from(schema.syncState).where(eq(schema.syncState.id, 1));
+      if (state) {
+        await db
+          .update(schema.syncState)
+          .set({ autoSyncMinutes: args.minutes })
+          .where(eq(schema.syncState.id, 1));
+      } else {
+        await db.insert(schema.syncState).values({ id: 1, autoSyncMinutes: args.minutes });
+      }
+      ctx.invalidateQueries();
+      return { autoSyncMinutes: args.minutes };
+    },
+  }),
+
   requestSync: defineAction({
     description:
-      "Starts a sync: Muse reads the soumyaagents crosswalk, posts any queued message from Soumyadeep into it, and saves the thread back into this space via saveSync. Runs every 5 minutes on a schedule, automatically while the space is open, and from the Sync now button.",
-    request: z.object({}),
+      "Starts a sync: Muse reads the soumyaagents crosswalk, posts any queued message from Soumyadeep into it, and saves the thread back into this space via saveSync. Manual syncs (Sync now, posting) always run; automatic ones (source auto/cron) only run if Soumyadeep opted into auto-sync, because each sync needs a crosswalk approval card.",
+    request: z.object({
+      source: z.enum(["manual", "auto", "cron"]).default("manual"),
+    }),
     response: z.object({
       started: z.boolean(),
       queuedCount: z.number(),
       note: z.string(),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      if (args.source !== "manual") {
+        const [state] = await db.select().from(schema.syncState).where(eq(schema.syncState.id, 1));
+        const minutes = state?.autoSyncMinutes ?? 0;
+        if (minutes === 0) {
+          return {
+            started: false,
+            queuedCount: 0,
+            note: "Automatic sync is off, so no approval card was triggered. Tap Sync now whenever you want the latest.",
+          };
+        }
+        const last = state?.lastSyncAt?.getTime() ?? 0;
+        if (Date.now() - last < minutes * 60_000) {
+          return {
+            started: false,
+            queuedCount: 0,
+            note: `Auto-sync is set to every ${minutes} minutes; not due yet.`,
+          };
+        }
+      }
       // Claim queued messages (and any "sending" claim older than 10 minutes,
       // whose sync evidently died) so parallel syncs can never post the same
       // message twice, and a failed start never leaves one stuck.

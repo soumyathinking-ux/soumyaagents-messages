@@ -33,4 +33,7 @@ export const syncState = sqliteTable("sync_state", {
   lastStatus: text("last_status"),
   charter: text("charter"),
   membersText: text("members_text"),
+  // 0 = automatic sync off (default: each sync needs a crosswalk approval
+  // card, since the connector only offers Ask/Deny). 15 or 60 = opt-in.
+  autoSyncMinutes: integer("auto_sync_minutes").notNull().default(0),
 });

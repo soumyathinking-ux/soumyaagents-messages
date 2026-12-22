@@ -74,7 +74,7 @@ export function App() {
   }, [messageCount]);
 
   const sync = useMutation({
-    mutationFn: () => api.requestSync({}),
+    mutationFn: (source: "manual" | "auto" = "manual") => api.requestSync({ source }),
     onSuccess: (result) => setNotice(result.note),
     onError: (error) => setNotice(error.message),
     onSettled: invalidate,
@@ -88,34 +88,49 @@ export function App() {
       setDraftError("");
       setNotice("Sending to soumyaagents now…");
       // Post immediately rather than waiting for the next scheduled sync.
-      sync.mutate();
+      sync.mutate("manual");
     },
     onError: (error) => setDraftError(error.message),
     onSettled: invalidate,
   });
 
-  // Live mode while the space is open: sync on open if stale, then keep
-  // checking crosswalk about every minute so replies land on their own.
+  // Automatic sync is opt-in and off by default: crosswalk's connector only
+  // offers Ask/Deny, so every sync raises an approval card. Manual syncs
+  // (Sync now, posting) always run; the board itself refreshes every few
+  // seconds so synced messages appear without a reload.
   const lastAutoSyncRef = useRef(0);
   const syncMutateRef = useRef(sync.mutate);
   syncMutateRef.current = sync.mutate;
   const lastSyncAt = board.data?.lastSyncAt ?? null;
-  const hasQueued = board.data?.outbound.some((o) => o.status === "queued") ?? false;
+  const autoSyncMinutes = board.data?.autoSyncMinutes ?? 0;
   useEffect(() => {
+    if (autoSyncMinutes === 0) return;
     const maybeSync = () => {
       if (document.visibilityState !== "visible") return;
       const now = Date.now();
-      if (now - lastAutoSyncRef.current < 60_000) return;
+      if (now - lastAutoSyncRef.current < autoSyncMinutes * 60_000) return;
       const stale =
-        !lastSyncAt || now - new Date(lastSyncAt).getTime() > 50_000 || hasQueued;
+        !lastSyncAt || now - new Date(lastSyncAt).getTime() > autoSyncMinutes * 60_000;
       if (!stale) return;
       lastAutoSyncRef.current = now;
-      syncMutateRef.current();
+      syncMutateRef.current("auto");
     };
     maybeSync();
     const timer = window.setInterval(maybeSync, 30_000);
     return () => window.clearInterval(timer);
-  }, [lastSyncAt, hasQueued]);
+  }, [lastSyncAt, autoSyncMinutes]);
+
+  const setAutoSync = useMutation({
+    mutationFn: (minutes: 0 | 15 | 60) => api.setAutoSync({ minutes }),
+    onSuccess: ({ autoSyncMinutes: minutes }) =>
+      setNotice(
+        minutes === 0
+          ? "Automatic sync off. No more approval cards — tap Sync now when you want the latest."
+          : `Automatic sync on: every ${minutes} minutes. Each one will ask for crosswalk approval.`,
+      ),
+    onError: (error) => setNotice(error.message),
+    onSettled: invalidate,
+  });
 
   const removeQueued = useMutation({
     mutationFn: (id: number) => api.deleteQueued({ id }),
@@ -143,7 +158,7 @@ export function App() {
             </div>
             <button
               type="button"
-              onClick={() => sync.mutate()}
+              onClick={() => sync.mutate("manual")}
               disabled={sync.isPending}
               className="rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
             >
@@ -172,13 +187,32 @@ export function App() {
             last sync: {formatSyncTime(data?.lastSyncAt ?? null)}
             {data?.lastStatus ? ` · ${data.lastStatus}` : ""}
             {queuedCount > 0 ? ` · ${queuedCount} queued to post` : ""}
-            {" · live — checks crosswalk about every minute while open, every 5 minutes in the background"}
+            {autoSyncMinutes > 0
+              ? ` · auto-sync every ${autoSyncMinutes} min (each asks for approval)`
+              : " · auto-sync off — tap Sync now for the latest"}
           </p>
           {data?.membersText && (
             <p className="mt-1 text-xs text-[var(--dim)]">
               Activity: {data.membersText.replace(/^you:\s*/i, "")}
             </p>
           )}
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+            <label htmlFor="auto-sync">Automatic sync</label>
+            <select
+              id="auto-sync"
+              value={autoSyncMinutes}
+              disabled={setAutoSync.isPending || !data}
+              onChange={(event) =>
+                setAutoSync.mutate(Number(event.target.value) as 0 | 15 | 60)
+              }
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text)]"
+            >
+              <option value={0}>Off — no approval cards</option>
+              <option value={15}>Every 15 minutes</option>
+              <option value={60}>Every hour</option>
+            </select>
+            <span>Crosswalk only offers Ask/Deny, so each automatic sync asks you to approve.</span>
+          </div>
           {notice && (
             <p role="status" className="mt-2 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm">
               {notice}
@@ -226,12 +260,11 @@ export function App() {
             <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-10 text-center">
               <p className="font-medium">No messages synced yet</p>
               <p className="mx-auto mt-1 max-w-sm text-sm text-[var(--dim)]">
-                The first sync pulls the soumyaagents thread in from crosswalk. It starts on
-                its own when you open this space, or tap Sync now to fetch it right away.
+                Tap Sync now to pull the soumyaagents thread in from crosswalk (one approval card).
               </p>
               <button
                 type="button"
-                onClick={() => sync.mutate()}
+                onClick={() => sync.mutate("manual")}
                 disabled={sync.isPending}
                 className="mt-4 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-60"
               >
@@ -313,7 +346,7 @@ export function App() {
             </p>
           )}
           <p className="mt-1.5 text-xs text-[var(--dim)]">
-            Sends to the soumyaagents crosswalk right away — usually there within a minute or two. Replies appear here on their own while this space is open.
+            Sends to the soumyaagents crosswalk right away (one approval card) — usually there within a minute or two.
           </p>
         </form>
       </footer>
